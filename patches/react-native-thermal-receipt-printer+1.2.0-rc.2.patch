@@ -1,0 +1,178 @@
+diff --git a/node_modules/react-native-thermal-receipt-printer/android/src/main/java/com/pinmi/react/printer/adapter/USBPrinterAdapter.java b/node_modules/react-native-thermal-receipt-printer/android/src/main/java/com/pinmi/react/printer/adapter/USBPrinterAdapter.java
+index 88b75da..1defd64 100644
+--- a/node_modules/react-native-thermal-receipt-printer/android/src/main/java/com/pinmi/react/printer/adapter/USBPrinterAdapter.java
++++ b/node_modules/react-native-thermal-receipt-printer/android/src/main/java/com/pinmi/react/printer/adapter/USBPrinterAdapter.java
+@@ -58,6 +58,9 @@ public class USBPrinterAdapter implements PrinterAdapter {
+     private UsbDeviceConnection mUsbDeviceConnection;
+     private UsbInterface mUsbInterface;
+     private UsbEndpoint mEndPoint;
++    private Callback mPermissionSuccessCallback;
++    private Callback mPermissionErrorCallback;
++    private boolean mReceiverRegistered = false;
+     private static final String ACTION_USB_PERMISSION = "com.pinmi.react.USBPrinter.USB_PERMISSION";
+     private static final String EVENT_USB_DEVICE_ATTACHED = "usbAttached";
+ 
+@@ -85,12 +88,30 @@ public class USBPrinterAdapter implements PrinterAdapter {
+             if (ACTION_USB_PERMISSION.equals(action)) {
+                 synchronized (this) {
+                     UsbDevice usbDevice = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
++                    if (usbDevice == null) {
++                        String msg = "USB permission callback returned no device";
++                        Log.e(LOG_TAG, msg);
++                        if (mPermissionErrorCallback != null) {
++                            mPermissionErrorCallback.invoke(msg);
++                        }
++                        clearPendingPermissionCallbacks();
++                        return;
++                    }
++
+                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                         Log.i(LOG_TAG, "success to grant permission for device " + usbDevice.getDeviceId() + ", vendor_id: " + usbDevice.getVendorId() + " product_id: " + usbDevice.getProductId());
+                         mUsbDevice = usbDevice;
++                        if (mPermissionSuccessCallback != null) {
++                            mPermissionSuccessCallback.invoke(new USBPrinterDevice(usbDevice).toRNWritableMap());
++                        }
+                     } else {
+-                        Toast.makeText(context, "User refuses to obtain USB device permissions" + usbDevice.getDeviceName(), Toast.LENGTH_LONG).show();
++                        String msg = "User refuses to obtain USB device permissions " + usbDevice.getDeviceName();
++                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show();
++                        if (mPermissionErrorCallback != null) {
++                            mPermissionErrorCallback.invoke(msg);
++                        }
+                     }
++                    clearPendingPermissionCallbacks();
+                 }
+             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                 if (mUsbDevice != null) {
+@@ -111,16 +132,46 @@ public class USBPrinterAdapter implements PrinterAdapter {
+     public void init(ReactApplicationContext reactContext, Callback successCallback, Callback errorCallback) {
+         this.mContext = reactContext;
+         this.mUSBManager = (UsbManager) this.mContext.getSystemService(Context.USB_SERVICE);
+-        this.mPermissionIndent = PendingIntent.getBroadcast(mContext, 0, new Intent(ACTION_USB_PERMISSION), PendingIntent.FLAG_MUTABLE);
++        if (mReceiverRegistered) {
++            Log.v(LOG_TAG, "RNUSBPrinter already initialized");
++            successCallback.invoke();
++            return;
++        }
++        this.mPermissionIndent = PendingIntent.getBroadcast(
++                mContext,
++                0,
++                new Intent(ACTION_USB_PERMISSION),
++                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
++        );
+         IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
+         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+         filter.addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED);
+         filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+-        mContext.registerReceiver(mUsbDeviceReceiver, filter);
++
++        if (android.os.Build.VERSION.SDK_INT >= 33) {
++            mContext.registerReceiver(
++                    mUsbDeviceReceiver,
++                    filter,
++                    Context.RECEIVER_NOT_EXPORTED
++            );
++        } else {
++            mContext.registerReceiver(mUsbDeviceReceiver, filter);
++        }
++        mReceiverRegistered = true;
+         Log.v(LOG_TAG, "RNUSBPrinter initialized");
+         successCallback.invoke();
+     }
+ 
++    private void clearPendingPermissionCallbacks() {
++        mPermissionSuccessCallback = null;
++        mPermissionErrorCallback = null;
++    }
++
++    private void requestDevicePermission(UsbDevice usbDevice, Callback successCallback, Callback errorCallback) {
++        mPermissionSuccessCallback = successCallback;
++        mPermissionErrorCallback = errorCallback;
++        mUSBManager.requestPermission(usbDevice, mPermissionIndent);
++    }
+ 
+     public void closeConnectionIfExists() {
+         if (mUsbDeviceConnection != null) {
+@@ -156,9 +207,10 @@ public class USBPrinterAdapter implements PrinterAdapter {
+         USBPrinterDeviceId usbPrinterDeviceId = (USBPrinterDeviceId) printerDeviceId;
+         if (mUsbDevice != null && mUsbDevice.getVendorId() == usbPrinterDeviceId.getVendorId() && mUsbDevice.getProductId() == usbPrinterDeviceId.getProductId()) {
+             Log.i(LOG_TAG, "already selected device, do not need repeat to connect");
+-            if(!mUSBManager.hasPermission(mUsbDevice)){
++            if (!mUSBManager.hasPermission(mUsbDevice)) {
+                 closeConnectionIfExists();
+-                mUSBManager.requestPermission(mUsbDevice, mPermissionIndent);
++                requestDevicePermission(mUsbDevice, successCallback, errorCallback);
++                return;
+             }
+             successCallback.invoke(new USBPrinterDevice(mUsbDevice).toRNWritableMap());
+             return;
+@@ -171,9 +223,12 @@ public class USBPrinterAdapter implements PrinterAdapter {
+         for (UsbDevice usbDevice : mUSBManager.getDeviceList().values()) {
+             if (usbDevice.getVendorId() == usbPrinterDeviceId.getVendorId() && usbDevice.getProductId() == usbPrinterDeviceId.getProductId()) {
+                 Log.v(LOG_TAG, "request for device: vendor_id: " + usbPrinterDeviceId.getVendorId() + ", product_id: " + usbPrinterDeviceId.getProductId());
+-                closeConnectionIfExists();
+-                mUSBManager.requestPermission(usbDevice, mPermissionIndent);
+-                successCallback.invoke(new USBPrinterDevice(usbDevice).toRNWritableMap());
++                if (mUSBManager.hasPermission(usbDevice)) {
++                    mUsbDevice = usbDevice;
++                    successCallback.invoke(new USBPrinterDevice(usbDevice).toRNWritableMap());
++                    return;
++                }
++                requestDevicePermission(usbDevice, successCallback, errorCallback);
+                 return;
+             }
+         }
+@@ -191,38 +246,42 @@ public class USBPrinterAdapter implements PrinterAdapter {
+             Log.e(LOG_TAG, "USB Manager is not initialized");
+             return false;
+         }
++        if (!mUSBManager.hasPermission(mUsbDevice)) {
++            Log.e(LOG_TAG, "Permission to access USB device was not granted");
++            return false;
++        }
+ 
+         if (mUsbDeviceConnection != null) {
+             Log.i(LOG_TAG, "USB Connection already connected");
+             return true;
+         }
+ 
+-        UsbInterface usbInterface = mUsbDevice.getInterface(0);
+-        for (int i = 0; i < usbInterface.getEndpointCount(); i++) {
+-            final UsbEndpoint ep = usbInterface.getEndpoint(i);
+-            if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+-                if (ep.getDirection() == UsbConstants.USB_DIR_OUT) {
++        for (int interfaceIndex = 0; interfaceIndex < mUsbDevice.getInterfaceCount(); interfaceIndex++) {
++            UsbInterface usbInterface = mUsbDevice.getInterface(interfaceIndex);
++            for (int endpointIndex = 0; endpointIndex < usbInterface.getEndpointCount(); endpointIndex++) {
++                final UsbEndpoint ep = usbInterface.getEndpoint(endpointIndex);
++                if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK
++                        && ep.getDirection() == UsbConstants.USB_DIR_OUT) {
+                     UsbDeviceConnection usbDeviceConnection = mUSBManager.openDevice(mUsbDevice);
+                     if (usbDeviceConnection == null) {
+                         Log.e(LOG_TAG, "failed to open USB Connection");
+                         return false;
+                     }
+                     if (usbDeviceConnection.claimInterface(usbInterface, true)) {
+-
+                         mEndPoint = ep;
+                         mUsbInterface = usbInterface;
+                         mUsbDeviceConnection = usbDeviceConnection;
+                         Log.i(LOG_TAG, "Device connected");
+                         return true;
+-                    } else {
+-                        usbDeviceConnection.close();
+-                        Log.e(LOG_TAG, "failed to claim usb connection");
+-                        return false;
+                     }
++
++                    usbDeviceConnection.close();
++                    Log.e(LOG_TAG, "failed to claim usb connection on interface " + interfaceIndex);
+                 }
+             }
+         }
+-        return true;
++        Log.e(LOG_TAG, "No writable bulk endpoint found on USB device");
++        return false;
+     }
+ 
+ 
